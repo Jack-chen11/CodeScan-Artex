@@ -31,7 +31,8 @@ func mcpTokenView(t *db.MCPToken, now time.Time) map[string]any {
 	}
 	out := map[string]any{
 		"id": t.ID, "name": t.Name, "prefix": t.Prefix, "project_ids": t.ProjectIDs,
-		"status": status, "expires_at": utcStamp(t.ExpiresAt), "created_at": utcStamp(t.CreatedAt),
+		"allow_write": t.AllowWrite,
+		"status":      status, "expires_at": utcStamp(t.ExpiresAt), "created_at": utcStamp(t.CreatedAt),
 	}
 	if t.LastUsedAt != nil {
 		out["last_used_at"] = utcStamp(*t.LastUsedAt)
@@ -113,19 +114,18 @@ func (s *Server) getMCPAccess(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	projects := []map[string]any{}
-	if !viewAll {
-		// Available project restrictions are based on current account visibility,
-		// not on any token's existing allowlist.
-		ps, _, err := pg.MCPListProjects(u, nil, "", 100, 0)
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "读取可见项目失败")
-			return
-		}
-		for _, p := range ps {
-			projects = append(projects, map[string]any{
-				"id": p.ID, "display_name": mcpDisplayName(p.Name, p.Description), "status": p.Status, "archived": p.Archived,
-			})
-		}
+	// Available project restrictions are based on the current account's visibility,
+	// not on any token's existing allowlist. Always populated (even when an admin
+	// is viewing all accounts) so the token-creation form keeps its project picker.
+	ps, _, err := pg.MCPListProjects(u, nil, "", 100, 0)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "读取可见项目失败")
+		return
+	}
+	for _, p := range ps {
+		projects = append(projects, map[string]any{
+			"id": p.ID, "display_name": mcpDisplayName(p.Name, p.Description), "status": p.Status, "archived": p.Archived,
+		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"enabled": enabled, "endpoint_path": "/mcp", "transport": "Streamable HTTP",
@@ -133,14 +133,7 @@ func (s *Server) getMCPAccess(w http.ResponseWriter, r *http.Request) {
 		"tokens": mcpTokenViews(tokens, time.Now()), "audit": mcpAuditViews(audits, viewAll),
 		"projects": projects, "projects_truncated": len(projects) == 100,
 		"issue_type_catalog": db.IssueTypeCatalog, "access_value_catalog": db.AccessValueCatalog,
-		"tools": []map[string]any{
-			{"name": "list_projects", "title": "查找可见项目"},
-			{"name": "get_project", "title": "项目概览"},
-			{"name": "search_findings", "title": "按问题类型和关键词搜索漏洞"},
-			{"name": "get_finding", "title": "漏洞详情、关联接口与 AI 推演报文"},
-			{"name": "list_endpoints", "title": "列出项目接口与权限画像"},
-			{"name": "get_endpoint", "title": "接口权限画像详情"},
-		},
+		"tools":    mcpAccessToolCatalog(),
 		"is_admin": u.IsAdmin, "view_all": viewAll,
 	})
 }
@@ -162,6 +155,11 @@ func (s *Server) createMCPAccessToken(w http.ResponseWriter, r *http.Request) {
 		Name          string  `json:"name"`
 		ExpiresInDays int     `json:"expires_in_days"`
 		ProjectIDs    []int64 `json:"project_ids"`
+		// AllowWrite grants the token access to the control tools (create_task,
+		// control_task, add_task_hint, add_task_goal, send_task_message,
+		// update_finding). It is NOT a permission grant: every call still checks
+		// the owner's current account enablement, department role and visibility.
+		AllowWrite bool `json:"allow_write"`
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -180,6 +178,14 @@ func (s *Server) createMCPAccessToken(w http.ResponseWriter, r *http.Request) {
 	if days < 1 || days > mcpMaxTokenDays {
 		writeErr(w, http.StatusBadRequest, "有效期必须在 1–365 天之间")
 		return
+	}
+	// 只读账号（纯部门访客）没有可写操作，直接不给它签发可写令牌。
+	if body.AllowWrite {
+		perms := s.permissionsFor(u)
+		if !perms.CanCreateTask && !perms.CanChat {
+			writeErr(w, http.StatusForbidden, "当前账号没有创建/控制任务的权限，不能创建可写令牌")
+			return
+		}
 	}
 	seen := map[int64]bool{}
 	projectIDs := make([]int64, 0, len(body.ProjectIDs))
@@ -219,7 +225,7 @@ func (s *Server) createMCPAccessToken(w http.ResponseWriter, r *http.Request) {
 	raw := "artex_mcp_" + base64.RawURLEncoding.EncodeToString(secret)
 	prefix := raw[:len("artex_mcp_")+6] + "…"
 	expires := now.Add(time.Duration(days) * 24 * time.Hour)
-	token, err := pg.CreateMCPToken(u.ID, name, prefix, hashMCPToken(raw), expires, projectIDs)
+	token, err := pg.CreateMCPToken(u.ID, name, prefix, hashMCPToken(raw), expires, projectIDs, body.AllowWrite)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "保存令牌失败")
 		return

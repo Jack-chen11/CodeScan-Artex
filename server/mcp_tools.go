@@ -61,7 +61,7 @@ func mcpToolAnnotations() map[string]any {
 	return map[string]any{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
 }
 
-func mcpToolDefinitions() []map[string]any {
+func mcpReadToolDefinitions() []map[string]any {
 	limit := map[string]any{"type": "integer", "minimum": 1, "maximum": 50, "default": 20, "description": "每页条数，默认 20，最大 50。"}
 	cursor := map[string]any{"type": "string", "description": "上一页响应返回的 next_cursor；首页省略。"}
 	projectID := map[string]any{"type": "integer", "minimum": 1, "description": "项目 ID（平台内部为任务 ID），必须来自当前令牌可见的 list_projects。"}
@@ -124,15 +124,30 @@ func mcpToolDefinitions() []map[string]any {
 			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{"project_id": projectID, "endpoint_id": map[string]any{"type": "integer", "minimum": 1, "description": "该项目的接口资产 ID；先用 list_endpoints 获取。"}}, "required": []string{"project_id", "endpoint_id"}, "additionalProperties": noExtra},
 			"annotations": mcpToolAnnotations(),
 		},
+		mcpTaskStatusToolDefinition(),
 	}
+}
+
+// mcpToolDefinitions returns the read-only tool list. Kept for callers/tests
+// that predate write-scoped tokens; tools/list uses mcpToolDefinitionsFor.
+func mcpToolDefinitions() []map[string]any { return mcpReadToolDefinitions() }
+
+// mcpToolDefinitionsFor returns the tools exposed for one token. Control tools
+// are only advertised to tokens explicitly issued with allow_write=true.
+func mcpToolDefinitionsFor(allowWrite bool) []map[string]any {
+	out := mcpReadToolDefinitions()
+	if allowWrite {
+		out = append(out, mcpControlToolDefinitions()...)
+	}
+	return out
 }
 
 func mcpKnownTool(name string) bool {
 	switch name {
-	case "list_projects", "get_project", "search_findings", "get_finding", "list_endpoints", "get_endpoint":
+	case "list_projects", "get_project", "search_findings", "get_finding", "list_endpoints", "get_endpoint", "get_task_status":
 		return true
 	default:
-		return false
+		return mcpKnownControlTool(name)
 	}
 }
 
@@ -392,6 +407,20 @@ func (s *Server) dispatchMCPTool(ctx context.Context, session *mcpSession, name 
 		out = s.mcpListEndpoints(ctx, session, raw)
 	case "get_endpoint":
 		out = s.mcpGetEndpoint(ctx, session, raw)
+	case "get_task_status":
+		out = s.mcpGetTaskStatus(ctx, session, raw)
+	case "create_task":
+		out = s.mcpCreateTask(ctx, session, raw)
+	case "control_task":
+		out = s.mcpControlTask(ctx, session, raw)
+	case "add_task_hint":
+		out = s.mcpAddTaskHint(ctx, session, raw)
+	case "add_task_goal":
+		out = s.mcpAddTaskGoal(ctx, session, raw)
+	case "send_task_message":
+		out = s.mcpSendTaskMessage(ctx, session, raw)
+	case "update_finding":
+		out = s.mcpUpdateFinding(ctx, session, raw)
 	default:
 		out = mcpToolFailure("unknown_tool", "unknown tool")
 	}
