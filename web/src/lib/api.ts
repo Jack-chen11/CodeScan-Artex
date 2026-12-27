@@ -32,6 +32,10 @@ import type {
   DailyTokenBucket,
   DeleteTaskOptions,
   DeleteTaskResult,
+  Department,
+  DepartmentMember,
+  DepartmentMembershipInput,
+  DepMaterializeResult,
   Edge,
   EvidenceBodyPreview,
   ExplorationNodePage,
@@ -44,12 +48,15 @@ import type {
   FindingQuery,
   FindingRawPacket,
   FindingRetest,
-  TaskFindingRetest,
   FindingStats,
   FindingStatus,
   FindingsPage,
   FindingTraffic,
   FindingTrafficDetail,
+  GithubHistoryCommitPage,
+  GithubHistoryRangePreview,
+  HistoryWindow,
+  ImportGithubResult,
   IntentAsset,
   InterceptApprovalFilter,
   InterceptApprovalRow,
@@ -70,16 +77,17 @@ import type {
   LLMRetryOverride,
   LLMRetryPolicy,
   LLMTask,
-  MCPServer,
-  MCPTool,
   MCPAccessOverview,
   MCPIssuedToken,
+  MCPServer,
+  MCPTool,
   MissingSkill,
   ModelTokenStat,
   NotificationChannel,
   NotificationDelivery,
   NotificationFilter,
   NotificationMeta,
+  Permissions,
   PromptVar,
   PromptVersion,
   SessionTokenUsage,
@@ -97,16 +105,22 @@ import type {
   TaskAssetScopeMutation,
   TaskCategory,
   TaskConstraint,
+  TaskDependency,
+  TaskDependencyList,
+  TaskDepsImportResult,
+  TaskFindingRetest,
   TaskGoal,
+  TaskLeads,
   TaskLLMResolutions,
   TaskNode,
   TaskScopeRow,
   TaskTemplate,
+  TaskUpload,
   TokenTotal,
   TokenUsage,
   Tool,
-  ToolUsageStat,
   ToolStat,
+  ToolUsageStat,
   TrafficDetail,
   TrafficEvidenceRef,
   TrafficEvidenceRole,
@@ -115,20 +129,6 @@ import type {
   UpdateCheck,
   UsageStats,
   UserAccount,
-  Department,
-  DepartmentMember,
-  DepartmentMembershipInput,
-  Permissions,
-  TaskUpload,
-  GithubHistoryCommitPage,
-  GithubHistoryRangePreview,
-  HistoryWindow,
-  ImportGithubResult,
-  TaskDependency,
-  TaskDependencyList,
-  TaskDepsImportResult,
-  DepMaterializeResult,
-  TaskLeads,
   WorkspaceFile,
   WorkspaceListing,
 } from "@/lib/types";
@@ -312,8 +312,7 @@ export const api = {
 
   // ---- departments（部门管理）----
   departments: () => get<{ departments: Department[] }>("/departments").then((r) => arr(r.departments)),
-  createDepartment: (name: string, description: string) =>
-    post<Department>("/departments", { name, description }),
+  createDepartment: (name: string, description: string) => post<Department>("/departments", { name, description }),
   updateDepartment: (id: number, name: string, description: string) =>
     patch<Department>(`/departments/${id}`, { name, description }),
   deleteDepartment: (id: number) => del<{ deleted: number }>(`/departments/${id}`),
@@ -382,10 +381,25 @@ export const api = {
       body: JSON.stringify({ repo_url: repoUrl, ref, history_range: range }),
       signal,
     }),
-  importFromGithub: (repoUrl: string, ref?: string, confirmLarge?: boolean, signal?: AbortSignal, historySelection?: string[], range?: { window: HistoryWindow; proof: string }) =>
+  importFromGithub: (
+    repoUrl: string,
+    ref?: string,
+    confirmLarge?: boolean,
+    signal?: AbortSignal,
+    historySelection?: string[],
+    range?: { window: HistoryWindow; proof: string },
+  ) =>
     http<ImportGithubResult>("/tasks/import/github", {
       method: "POST",
-      body: JSON.stringify({ repo_url: repoUrl, ref: ref ?? "", confirm_large: confirmLarge ?? false, history_selection: historySelection, history_range: range?.window, history_range_proof: range?.proof, authorized: historySelection || range ? true : undefined }),
+      body: JSON.stringify({
+        repo_url: repoUrl,
+        ref: ref ?? "",
+        confirm_large: confirmLarge ?? false,
+        history_selection: historySelection,
+        history_range: range?.window,
+        history_range_proof: range?.proof,
+        authorized: historySelection || range ? true : undefined,
+      }),
       signal,
     }),
   // taskUpload 轮询一次导入状态。注意路径是 task-uploads 而不是 tasks/uploads：
@@ -550,8 +564,7 @@ export const api = {
   // 让「DB 说有 40 条、Agent 却只看到 20 条」这种事发生。
   taskLeads: (id: string) => get<TaskLeads>(`/tasks/${encodeURIComponent(id)}/leads`),
   // 触发重扫：后端异步执行，立刻返回 202；调用方轮询 taskLeads 看状态变化。
-  rescanTaskLeads: (id: string) =>
-    post<{ status: string }>(`/tasks/${encodeURIComponent(id)}/leads/rescan`),
+  rescanTaskLeads: (id: string) => post<{ status: string }>(`/tasks/${encodeURIComponent(id)}/leads/rescan`),
 
   // ---- 第三方依赖（Java jar / .m2）----
   // 清单：坐标/类数/大小/源码状态 + 当前反编译能力。后端只读库，不触发反编译。
@@ -1140,8 +1153,7 @@ export const api = {
   // 渠道是多实例资源（同一类型可配多个机器人、各有过滤规则），因此独立成组，
   // 不塞进扁平的 settings 键值里。
   notifyMeta: () => get<NotificationMeta>(`/notify/meta`),
-  notifyChannels: () =>
-    get<{ channels: NotificationChannel[] }>(`/notify/channels`).then((r) => arr(r.channels)),
+  notifyChannels: () => get<{ channels: NotificationChannel[] }>(`/notify/channels`).then((r) => arr(r.channels)),
   notifyCreateChannel: (payload: {
     name: string;
     kind: string;
@@ -1735,11 +1747,15 @@ export const api = {
   applyUpdate: () => post<{ ok: boolean; target: string }>(`/update/apply`),
   rollbackUpdate: () => post<{ ok: boolean }>(`/update/rollback`),
 
-  // ---- 对外只读 MCP 接入 ----
+  // ---- 对外 MCP 接入（只读查询 + 可选控制能力）----
   // 令牌明文只在创建响应中出现一次；列表接口永远不返回明文或哈希。
   mcpAccess: (all = false) => get<MCPAccessOverview>(`/mcp-access${all ? "?all=1" : ""}`),
-  createMCPAccessToken: (body: { name: string; expires_in_days: number; project_ids: number[] }) =>
-    post<MCPIssuedToken>("/mcp-access/tokens", body),
+  createMCPAccessToken: (body: {
+    name: string;
+    expires_in_days: number;
+    project_ids: number[];
+    allow_write?: boolean;
+  }) => post<MCPIssuedToken>("/mcp-access/tokens", body),
   revokeMCPAccessToken: (id: number) => post<{ ok: boolean }>(`/mcp-access/tokens/${id}/revoke`),
   setMCPAccessEnabled: (enabled: boolean) => put<{ enabled: boolean }>("/mcp-access/settings", { enabled }),
 };

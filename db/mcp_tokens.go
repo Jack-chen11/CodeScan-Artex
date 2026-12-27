@@ -20,6 +20,7 @@ type MCPToken struct {
 	Name       string     `json:"name"`
 	Prefix     string     `json:"prefix"`
 	ProjectIDs []int64    `json:"project_ids"`
+	AllowWrite bool       `json:"allow_write"`
 	ExpiresAt  time.Time  `json:"expires_at"`
 	RevokedAt  *time.Time `json:"revoked_at,omitempty"`
 	LastUsedAt *time.Time `json:"last_used_at,omitempty"`
@@ -42,18 +43,19 @@ type MCPAuditLog struct {
 	CreatedAt   time.Time `json:"created_at"`
 }
 
-// CreateMCPToken stores a hash and optional project allowlist atomically.
-func (d *DB) CreateMCPToken(userID int64, name, prefix, tokenHash string, expiresAt time.Time, projectIDs []int64) (*MCPToken, error) {
+// CreateMCPToken stores a hash, optional project allowlist and the write-scope
+// capability flag atomically.
+func (d *DB) CreateMCPToken(userID int64, name, prefix, tokenHash string, expiresAt time.Time, projectIDs []int64, allowWrite bool) (*MCPToken, error) {
 	tx, err := d.Begin()
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback() //nolint:errcheck
-	t := &MCPToken{UserID: userID, Name: name, Prefix: prefix, ProjectIDs: append([]int64{}, projectIDs...)}
+	t := &MCPToken{UserID: userID, Name: name, Prefix: prefix, ProjectIDs: append([]int64{}, projectIDs...), AllowWrite: allowWrite}
 	if err := tx.QueryRow(`
-INSERT INTO mcp_tokens(user_id,name,token_prefix,token_hash,expires_at)
-VALUES($1,$2,$3,$4,$5) RETURNING id,created_at,expires_at`,
-		userID, name, prefix, tokenHash, expiresAt).Scan(&t.ID, &t.CreatedAt, &t.ExpiresAt); err != nil {
+INSERT INTO mcp_tokens(user_id,name,token_prefix,token_hash,expires_at,allow_write)
+VALUES($1,$2,$3,$4,$5,$6) RETURNING id,created_at,expires_at`,
+		userID, name, prefix, tokenHash, expiresAt, allowWrite).Scan(&t.ID, &t.CreatedAt, &t.ExpiresAt); err != nil {
 		return nil, err
 	}
 	for _, pid := range projectIDs {
@@ -70,7 +72,7 @@ VALUES($1,$2,$3,$4,$5) RETURNING id,created_at,expires_at`,
 func scanMCPToken(sc interface{ Scan(...any) error }) (*MCPToken, error) {
 	var t MCPToken
 	var revoked, used sql.NullTime
-	if err := sc.Scan(&t.ID, &t.UserID, &t.Owner, &t.OwnerName, &t.Name, &t.Prefix, &t.ExpiresAt, &revoked, &used, &t.CreatedAt); err != nil {
+	if err := sc.Scan(&t.ID, &t.UserID, &t.Owner, &t.OwnerName, &t.Name, &t.Prefix, &t.ExpiresAt, &revoked, &used, &t.AllowWrite, &t.CreatedAt); err != nil {
 		return nil, err
 	}
 	if revoked.Valid {
@@ -89,7 +91,7 @@ func scanMCPToken(sc interface{ Scan(...any) error }) (*MCPToken, error) {
 // only be used after an administrator check in the server layer.
 func (d *DB) ListMCPTokens(userID int64) ([]*MCPToken, error) {
 	rows, err := d.Query(`
-SELECT t.id,t.user_id,COALESCE(u.username,''),COALESCE(NULLIF(u.display_name,''),u.username,''),t.name,t.token_prefix,t.expires_at,t.revoked_at,t.last_used_at,t.created_at
+SELECT t.id,t.user_id,COALESCE(u.username,''),COALESCE(NULLIF(u.display_name,''),u.username,''),t.name,t.token_prefix,t.expires_at,t.revoked_at,t.last_used_at,t.allow_write,t.created_at
 FROM mcp_tokens t LEFT JOIN users u ON u.id=t.user_id
 WHERE ($1::bigint <= 0 OR t.user_id=$1)
 ORDER BY t.created_at DESC,t.id DESC`, userID)
@@ -162,7 +164,7 @@ WHERE id=$1 AND revoked_at IS NULL AND ($2::bool=false OR user_id=$3)`, id, ownO
 // enablement, memberships and project visibility are checked separately per call.
 func (d *DB) LookupMCPToken(tokenHash string) (*MCPToken, error) {
 	t, err := scanMCPToken(d.QueryRow(`
-SELECT t.id,t.user_id,COALESCE(u.username,''),COALESCE(NULLIF(u.display_name,''),u.username,''),t.name,t.token_prefix,t.expires_at,t.revoked_at,t.last_used_at,t.created_at
+SELECT t.id,t.user_id,COALESCE(u.username,''),COALESCE(NULLIF(u.display_name,''),u.username,''),t.name,t.token_prefix,t.expires_at,t.revoked_at,t.last_used_at,t.allow_write,t.created_at
 FROM mcp_tokens t JOIN users u ON u.id=t.user_id
 WHERE t.token_hash=$1 AND t.revoked_at IS NULL AND t.expires_at > now()`, tokenHash))
 	if errors.Is(err, sql.ErrNoRows) {

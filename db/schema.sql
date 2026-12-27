@@ -1709,8 +1709,12 @@ CREATE TABLE IF NOT EXISTS mcp_tokens (
     expires_at   TIMESTAMPTZ NOT NULL,
     revoked_at   TIMESTAMPTZ,
     last_used_at TIMESTAMPTZ,
+    allow_write  BOOLEAN NOT NULL DEFAULT false,
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- allow_write 是令牌的能力位：默认只读；为 true 时 MCP 才暴露并允许调用 create_task / control_task 等控制类工具。
+-- 它不授予权限：每次调用仍按令牌所属账号当前的部门角色与任务可见性重新判定。
+ALTER TABLE mcp_tokens ADD COLUMN IF NOT EXISTS allow_write BOOLEAN NOT NULL DEFAULT false;
 CREATE INDEX IF NOT EXISTS idx_mcp_tokens_user ON mcp_tokens(user_id, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS mcp_token_projects (

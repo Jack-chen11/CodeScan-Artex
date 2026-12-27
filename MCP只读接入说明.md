@@ -1,13 +1,19 @@
-# MCP 只读接入
+# MCP 接入（只读查询 + 控制/协作）
 
-平台可以把已入库的代码审计结果以 **MCP（Model Context Protocol）** 开放给支持 Streamable HTTP 的 AI 客户端。这个入口面向查询结果，不负责发起扫描，也不是审计 Agent 使用的入站 MCP 工具配置。
+平台可以把已入库的代码审计结果与任务控制能力以 **MCP（Model Context Protocol）** 开放给支持 Streamable HTTP 的 AI 客户端。这个入口不负责审计 Agent 的入站 MCP 工具配置。
+
+令牌分两档能力：
+
+- **只读令牌（默认）**：只能调用 7 个查询工具，不能修改任何数据或控制任务。
+- **可写令牌（`allow_write`）**：额外获得 6 个控制/协作工具（创建审计任务、启动/暂停/继续任务、注入战略提示、新增审计目标、给主 Agent 发消息、更新漏洞处置信息）。
+- 能力位不是权限授予：`allow_write` 只决定能否调用控制工具；每次调用仍按令牌所属账号**当前**的启用状态、部门角色与任务可见性重新判定（停用/降权/吊销在下一次调用立即生效）。纯部门访客不能创建可写令牌。
 
 ## 快速接入
 
 1. 管理员登录平台，在左侧「功能 → MCP 接入」打开「对外服务」开关（默认关闭）。
-2. 用户在同一页面创建个人访问令牌，选择有效期；可选「仅限指定项目」。令牌明文只显示一次，平台只保存 SHA-256 摘要。
+2. 用户在同一页面创建个人访问令牌，选择有效期；可选「仅限指定项目」与「允许写操作（allow_write）」勾选框。令牌明文只显示一次，平台只保存 SHA-256 摘要。也可直接调用 API：`POST /api/mcp-access/tokens`，body 传 `{"name":"...","expires_in_days":90,"allow_write":true,"project_ids":[]}`（需要登录 JWT）。
 3. 在 MCP 客户端中配置：
-   - 地址：`https://<平台地址>/mcp`
+   - 地址：`https://<平台地址>/mcp`（本机默认 `http://127.0.0.1:7878/mcp`）
    - 传输：Streamable HTTP（无状态 JSON 响应，POST）
    - 请求头：`Authorization: Bearer <个人访问令牌>`
 4. 调用 `initialize` → `notifications/initialized` → `tools/list` → `tools/call`。
@@ -15,6 +21,8 @@
 浏览器登录 JWT、Cookie 和查询参数令牌均不能用于 `/mcp`。生产环境必须通过 HTTPS 暴露，建议先仅在内网或可信网关后使用。
 
 ## 工具
+
+### 查询工具（所有令牌可用，全部只读）
 
 | 工具 | 作用 |
 |---|---|
@@ -24,8 +32,20 @@
 | `get_finding` | 漏洞详情：摘要、证据、报告、问题类型及关联接口的项目级权限画像，并返回 `ai_inferred_packets`（AI 推演复测报文正文，明确标注非证据）。 |
 | `list_endpoints` | 项目接口列表与权限画像；可按路径关键词、方法、权限取值过滤。 |
 | `get_endpoint` | 单接口的权限判断、来源、模型提供的源码位置线索和本项目关联漏洞。 |
+| `get_task_status` | 项目运行态：状态（created/running/paused/queued/done/failed 等）、LLM 是否就绪、主 Agent 对话是否进行中、目标列表、节点统计、漏洞计数、最近活动摘要（可截断）。只返回白名单字段，不返回提示词/原始流量/宿主机路径。 |
 
-六个工具全部标注只读，不能修改漏洞、控制任务、发起扫描或访问原始流量。
+### 控制/协作工具（仅 `allow_write=true` 令牌的 `tools/list` 可见；只读令牌调用返回 `write_scope_required`）
+
+| 工具 | 作用 |
+|---|---|
+| `create_task` | 创建代码审计任务并可选自动启动（`auto_start` 默认 true）。源码来源三选一：`repo_url`(+`ref`) 服务端导入 GitHub/GitLab；`source_path` 服务器本机目录或 .zip（仅管理员，自动跳过 `.git/.hg/.svn`）；`upload_id` 使用自己账号已就绪的上传。`auto_start` 在未配置 LLM 时只创建不启动并返回 warning。 |
+| `control_task` | `action=start` 启动任务（要求有源码包 + 可用 LLM）；`action=pause` 暂停；`action=resume` 继续已暂停任务。与页面任务控制行为一致。 |
+| `add_task_hint` | 向探索图写入一条战略提示并唤醒 planner（任务需处于运行/排队状态；暂停/终态先用 `control_task` 或 `add_task_goal` 恢复）。 |
+| `add_task_goal` | 新增一个审计目标（可带 `vulnclass`），通知 planner 并尝试复活任务（暂停/终态会拉回运行态继续审计）。 |
+| `send_task_message` | 给任务「主 Agent」发消息（等同于任务页对话输入框）。有可用 LLM 时异步处理并返回 `accepted`，回复写入活动流（`worker=mainagent`），用 `get_task_status` 的 `recent_activity` 读取；无 LLM 时退回规则模式直接返回 `reply`。同一任务正在处理上一条消息时返回 `busy`。 |
+| `update_finding` | 更新项目内一条漏洞的 `status`（pending/in_progress/confirmed/resolved/fixed/false_positive/ignored/duplicate/risk_accepted）、`severity`、`name`、`vulnclass`；至少提供一个字段。状态改为 confirmed 会触发知识库回填。不修改证据与报告正文。 |
+
+控制类工具同样受令牌 `project_ids` 白名单约束（限定项目的令牌调用范围外项目返回 `not_found`，且不能创建新任务），并受账号权限约束：创建任务需要管理员或部门所有者；控制/提示/目标/消息需要该任务可写（管理员、创建者、部门所有者）；部门访客只读。平台仍不提供通过 MCP 删除任务、修改证据/报告正文、发起原始扫描或访问原始流量的工具。
 
 ## “越权、未授权”怎么搜
 
@@ -155,9 +175,9 @@
 
 | 方法与路径 | 权限 | 说明 |
 |---|---|---|
-| `GET /api/mcp-access` | 登录 | 自己的令牌元数据、可见项目、自己的调用记录和服务状态。管理员 `?all=1` 查看全部账号。 |
-| `POST /api/mcp-access/tokens` | 登录 | `{name, expires_in_days, project_ids}`；明文只在本次响应返回。 |
+| `GET /api/mcp-access` | 登录 | 自己的令牌元数据（含 `allow_write`）、可见项目、自己的调用记录和服务状态。管理员 `?all=1` 查看全部账号。 |
+| `POST /api/mcp-access/tokens` | 登录 | `{name, expires_in_days, project_ids, allow_write}`；明文只在本次响应返回。纯部门访客不能创建 `allow_write=true` 的令牌。 |
 | `POST /api/mcp-access/tokens/{id}/revoke` | 本人/管理员 | 立即撤销。 |
 | `PUT /api/mcp-access/settings` | 管理员 | `{enabled: true/false}`，持久化到 `settings.mcp_server_enabled`。 |
 
-表结构见 `db/schema.sql` 的 MCP 只读接入段；业务检索实现在 `server/mcp_tools.go`，协议与鉴权在 `server/mcp_server.go`，令牌管理与审计在 `db/mcp_tokens.go`。项目归档包会保存并恢复项目级权限记录；旧归档缺该表时仍可恢复，权限会显示为未记录。
+表结构见 `db/schema.sql` 的 MCP 接入段（`mcp_tokens.allow_write` 默认 false）；查询工具实现在 `server/mcp_tools.go`，控制/协作工具实现在 `server/mcp_control.go`，协议与鉴权在 `server/mcp_server.go`，令牌管理与审计在 `db/mcp_tokens.go` / `server/mcp_access.go`。项目归档包会保存并恢复项目级权限记录；旧归档缺该表时仍可恢复，权限会显示为未记录。

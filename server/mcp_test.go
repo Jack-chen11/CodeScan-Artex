@@ -347,13 +347,16 @@ func TestMCPReadOnlyWorkflow(t *testing.T) {
 		t.Fatalf("notification status=%d body=%q", notify.Code, notify.Body.String())
 	}
 	toolsResp := decodeMCPTestResponse(t, mcpTestRPC(t, s, token, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
-	if toolsResp.Error != nil || len(toolsResp.Result.Tools) != 6 {
-		t.Fatalf("tools/list want six tools, got %+v", toolsResp)
+	if toolsResp.Error != nil || len(toolsResp.Result.Tools) != 7 {
+		t.Fatalf("tools/list want seven read tools, got %+v", toolsResp)
 	}
 	for _, tool := range toolsResp.Result.Tools {
 		ann, _ := tool["annotations"].(map[string]any)
 		if ann["readOnlyHint"] != true {
 			t.Fatalf("tool %v is not marked readOnlyHint", tool["name"])
+		}
+		if mcpToolRequiresWrite(tool["name"].(string)) {
+			t.Fatalf("read-only token was advertised write tool %v", tool["name"])
 		}
 	}
 

@@ -4,7 +4,7 @@
 export type TaskStatus = "created" | "queued" | "running" | "paused" | "done" | "failed" | "timeout";
 export type EngineMode = "exploring" | "paused" | "stalled" | "idle";
 
-// ---- 对外只读 MCP 接入（个人访问令牌，不是审计 Agent 的入站 MCP 配置）----
+// ---- 对外 MCP 接入（个人访问令牌，不是审计 Agent 的入站 MCP 配置）----
 export interface MCPAccessCatalogItem {
   code: string;
   label: string;
@@ -25,6 +25,7 @@ export interface MCPAccessToken {
   name: string;
   prefix: string;
   project_ids: number[];
+  allow_write: boolean;
   status: MCPAccessTokenStatus;
   expires_at: string;
   created_at: string;
@@ -49,6 +50,7 @@ export interface MCPAccessAudit {
 export interface MCPAccessTool {
   name: string;
   title: string;
+  requires_write?: boolean;
 }
 
 export interface MCPAccessOverview {
@@ -2046,7 +2048,12 @@ export interface FindingHistoryImpact {
   observed: HistoryLocation;
   introduced?: HistoryLocation;
   fixed?: HistoryLocation;
-  versions: { tag: string; sha: string; status: "affected" | "fixed" | "unaffected" | "unknown"; evidence?: HistoryLocation }[];
+  versions: {
+    tag: string;
+    sha: string;
+    status: "affected" | "fixed" | "unaffected" | "unknown";
+    evidence?: HistoryLocation;
+  }[];
   tags_complete: boolean;
 }
 
